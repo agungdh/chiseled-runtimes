@@ -3,9 +3,9 @@
 # Node.js 26 LTS on the chiselled Ubuntu 26.04 Node.js base.
 # Versions and checksums are pinned for reproducible builds; bump them together.
 ARG BASE_IMAGE=ghcr.io/agungdh/chiseled-runtimes/base:nodejs-ubuntu-26.04
-ARG NODE_VERSION=26.13.1
-ARG NODE_SHA256_AMD64=5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864
-ARG NODE_SHA256_ARM64=89e1853138db51e8b82d3e98ba9c0d3f2956a28e5e55ea1b7e12d25aae92d5dd
+ARG NODE_VERSION=26.14.0
+ARG NODE_SHA256_AMD64=9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1
+ARG NODE_SHA256_ARM64=99064162db575e6a4cf77a6c34ea278b41d535808078766ec6ebd833915e872b
 
 # Node.js 26 is the only LTS here whose official binary links libatomic. The
 # Node.js base leaves it out so Node.js 18-24 stay free of it.
