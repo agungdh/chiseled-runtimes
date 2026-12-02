@@ -14,8 +14,6 @@ used: amd64 jobs run on `ubuntu-26.04` and arm64 jobs on `ubuntu-26.04-arm`.
 A target is rebuilt when any file inside its directory changes. A language base
 is also rebuilt when the common base for its Ubuntu release changes, and a
 runtime is rebuilt when either its language base or the common base changes.
-ASP.NET Core runtime images reuse the .NET language base (see
-LANG_BASE_ALIASES) because both need the same native dependencies.
 Changes under .github/ rebuild everything, while changes elsewhere (README,
 scripts, ...) rebuild nothing.
 
@@ -67,11 +65,6 @@ ARCHES = (
         "default_runner": "ubuntu-26.04-arm",
     },
 )
-
-# ASP.NET Core is part of the .NET platform and needs the same native
-# dependencies, so its runtime images reuse the .NET language base instead of
-# carrying an identical copy of it.
-LANG_BASE_ALIASES = {"aspnet": "dotnet"}
 
 
 def git(*args: str) -> str:
@@ -306,7 +299,7 @@ def main() -> int:
     runtime_builds = []
     runtime_merges = []
     for context, target in sorted(runtimes.items()):
-        base_runtime = LANG_BASE_ALIASES.get(target["runtime"], target["runtime"])
+        base_runtime = target["runtime"]
         key = (base_runtime, target["ubuntu"])
         if target["ubuntu"] not in common_bases:
             print(

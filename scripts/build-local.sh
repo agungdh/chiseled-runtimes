@@ -22,8 +22,7 @@ set -euo pipefail
 #   PUSH            push images after a successful build (default: false)
 #   LATEST_TARGETS  space-separated targets that also get :latest
 #                   (default: java/25-ubuntu26.04 nodejs/26-ubuntu26.04
-#                   bun/1-ubuntu26.04 dotnet/11.0-ubuntu26.10
-#                   aspnet/11.0-ubuntu26.10)
+#                   bun/1-ubuntu26.04)
 #   REVISION        git revision recorded in labels/tags (default: current HEAD)
 #
 # With PUSH=true each architecture is pushed under <tag>-<arch> and then merged
@@ -35,7 +34,7 @@ OWNER="${OWNER:-agungdh}"
 REPO="${REPO:-chiseled-runtimes}"
 PLATFORMS="${PLATFORMS:-${PLATFORM:-linux/amd64}}"
 PUSH="${PUSH:-false}"
-LATEST_TARGETS="${LATEST_TARGETS:-java/25-ubuntu26.04 nodejs/26-ubuntu26.04 bun/1-ubuntu26.04 dotnet/11.0-ubuntu26.10 aspnet/11.0-ubuntu26.10}"
+LATEST_TARGETS="${LATEST_TARGETS:-java/25-ubuntu26.04 nodejs/26-ubuntu26.04 bun/1-ubuntu26.04}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
@@ -209,12 +208,7 @@ build_runtime() {
   version="${tag%%-ubuntu*}"
   ubuntu="${tag##*-ubuntu}"
 
-  # ASP.NET Core is part of the .NET platform and needs the same native
-  # dependencies, so its images reuse the .NET language base.
   base_runtime="${runtime}"
-  case "${runtime}" in
-    aspnet) base_runtime="dotnet" ;;
-  esac
   base_dir="base/${base_runtime}-ubuntu-${ubuntu}"
 
   if [[ ! -f "${base_dir}/Dockerfile" ]]; then
