@@ -2,8 +2,9 @@ name: check-updates
 
 on:
   schedule:
-    # Daily at 00:00 UTC (midnight).
-    - cron: "0 0 * * *"
+    # Twice daily at 00:07 and 12:07 UTC: off-minute so the run does not
+    # compete with the jobs GitHub schedules on the hour.
+    - cron: "7 0,12 * * *"
   workflow_dispatch:
 
 concurrency:
