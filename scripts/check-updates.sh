@@ -14,6 +14,7 @@ set -euo pipefail
 #   0  all pinned versions are up to date (or the updates were applied)
 #   1  updates are available (check mode only)
 #   2  usage error
+#   3  one or more checks failed
 #
 # Sources:
 #   chisel   -> latest stable release on GitHub (canonical/chisel)
@@ -40,6 +41,7 @@ Exit status:
   0  all pinned versions are up to date (or the updates were applied)
   1  updates are available (check mode only)
   2  usage error
+  3  one or more checks failed
 
 Sources:
   chisel   -> latest stable release on GitHub (canonical/chisel)
@@ -49,6 +51,8 @@ Sources:
               a plain JRE tarball (bell-sw/Liberica); CRaC-only builds skipped
 
 Set GITHUB_TOKEN (or GH_TOKEN) to raise the GitHub API rate limit.
+
+Progress is written to stderr; the final summary table is written to stdout.
 EOF
 }
 
@@ -82,7 +86,7 @@ if [[ -n "${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]]; then
 fi
 
 gh_api() {
-  curl -fsSL \
+  curl -fsSL --retry 3 --retry-delay 2 \
     -H "Accept: application/vnd.github+json" \
     -H "User-Agent: chiseled-runtimes-check-updates" \
     "${AUTH[@]}" \
@@ -92,13 +96,113 @@ gh_api() {
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-printf '==> Fetching upstream metadata\n'
-CHISEL_LATEST="$(gh_api /repos/canonical/chisel/releases/latest |
-  python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')"
-gh_api "/repos/oven-sh/bun/releases?per_page=30" >"${TMP_DIR}/bun.json"
-gh_api "/repos/bell-sw/Liberica/releases?per_page=100&page=1" >"${TMP_DIR}/liberica-1.json"
-gh_api "/repos/bell-sw/Liberica/releases?per_page=100&page=2" >"${TMP_DIR}/liberica-2.json"
-python3 - "${TMP_DIR}/liberica-1.json" "${TMP_DIR}/liberica-2.json" >"${TMP_DIR}/liberica.json" <<'PY'
+# ---------------------------------------------------------------------------
+# Progress helpers
+#
+# All progress/diagnostic output goes to stderr so that stdout only contains
+# the final summary table (useful when piping or redirecting the report).
+# ---------------------------------------------------------------------------
+
+section() {
+  printf '\n==> %s\n' "$*" >&2
+}
+
+step_begin() {
+  printf '  %-58s ... ' "$*" >&2
+}
+
+step_done() {
+  printf 'done\n' >&2
+}
+
+step_fail() {
+  printf 'FAILED\n' >&2
+}
+
+# Run a command as a progress step. Its stderr is hidden on success and
+# printed (indented) on failure so the failing step is obvious.
+with_step() { # <label> <command...>
+  local label="$1"
+  shift
+  local errfile="${TMP_DIR}/step.err"
+  local status=0
+
+  step_begin "${label}"
+  if "$@" 2>"${errfile}"; then
+    step_done
+    return 0
+  else
+    status=$?
+  fi
+
+  step_fail
+  printf 'error: %s (exit %d)\n' "${label}" "${status}" >&2
+  if [[ -s "${errfile}" ]]; then
+    sed 's/^/      /' "${errfile}" >&2
+  fi
+  return "${status}"
+}
+
+# Like with_step, but captures stdout into the named variable.
+with_step_capture() { # <label> <var> <command...>
+  local label="$1"
+  local var="$2"
+  shift 2
+  local errfile="${TMP_DIR}/step.err"
+  local status=0
+  local output=""
+
+  step_begin "${label}"
+  if output="$("$@" 2>"${errfile}")"; then
+    step_done
+    printf -v "${var}" '%s' "${output}"
+    return 0
+  else
+    status=$?
+  fi
+
+  step_fail
+  printf 'error: %s (exit %d)\n' "${label}" "${status}" >&2
+  if [[ -s "${errfile}" ]]; then
+    sed 's/^/      /' "${errfile}" >&2
+  fi
+  return "${status}"
+}
+
+require_step() { # <label> <command...>
+  with_step "$@" || {
+    printf 'error: cannot continue without %s\n' "$1" >&2
+    exit 3
+  }
+}
+
+require_capture() { # <label> <var> <command...>
+  with_step_capture "$@" || {
+    printf 'error: cannot continue without %s\n' "$1" >&2
+    exit 3
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Upstream metadata
+# ---------------------------------------------------------------------------
+
+fetch_chisel_latest() {
+  gh_api /repos/canonical/chisel/releases/latest |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])'
+}
+
+fetch_bun_releases() {
+  gh_api "/repos/oven-sh/bun/releases?per_page=30" >"${TMP_DIR}/bun.json"
+}
+
+fetch_liberica_page() { # <page>
+  gh_api "/repos/bell-sw/Liberica/releases?per_page=100&page=$1" \
+    >"${TMP_DIR}/liberica-$1.json"
+}
+
+merge_liberica_releases() {
+  python3 - "${TMP_DIR}/liberica-1.json" "${TMP_DIR}/liberica-2.json" >"${TMP_DIR}/liberica.json" <<'PY'
 import json
 import sys
 
@@ -110,7 +214,12 @@ for path in sys.argv[1:]:
         pass
 json.dump(releases, sys.stdout)
 PY
-curl -fsSL "https://nodejs.org/dist/index.json" >"${TMP_DIR}/node-index.json"
+}
+
+fetch_node_index() {
+  curl -fsSL --retry 3 --retry-delay 2 \
+    "https://nodejs.org/dist/index.json" >"${TMP_DIR}/node-index.json"
+}
 
 node_latest() { # <major>
   python3 - "${TMP_DIR}/node-index.json" "$1" <<'PY'
@@ -178,7 +287,8 @@ PY
 node_checksums() { # <version> -> "<amd64> <arm64>"
   local version="$1"
   local file="${TMP_DIR}/node-${version}-SHASUMS256.txt"
-  curl -fsSL "https://nodejs.org/dist/v${version}/SHASUMS256.txt" >"${file}"
+  curl -fsSL --retry 3 --retry-delay 2 \
+    "https://nodejs.org/dist/v${version}/SHASUMS256.txt" >"${file}"
   python3 - "${file}" "${version}" <<'PY'
 import sys
 
@@ -199,7 +309,8 @@ PY
 bun_checksums() { # <tag> -> "<amd64> <arm64>"
   local tag="$1"
   local file="${TMP_DIR}/${tag}-SHASUMS256.txt"
-  curl -fsSL "https://github.com/oven-sh/bun/releases/download/${tag}/SHASUMS256.txt" >"${file}"
+  curl -fsSL --retry 3 --retry-delay 2 \
+    "https://github.com/oven-sh/bun/releases/download/${tag}/SHASUMS256.txt" >"${file}"
   python3 - "${file}" <<'PY'
 import sys
 
@@ -243,17 +354,31 @@ PY
 
   # Older releases may not expose a digest in the API; hash the tarball instead.
   if [[ -z "${amd64}" ]]; then
-    amd64="$(curl -fsSL "https://github.com/bell-sw/Liberica/releases/download/${tag}/bellsoft-jre${tag}-linux-amd64.tar.gz" | sha256sum | cut -d' ' -f1)"
+    amd64="$(curl -fsSL --retry 3 --retry-delay 2 \
+      "https://github.com/bell-sw/Liberica/releases/download/${tag}/bellsoft-jre${tag}-linux-amd64.tar.gz" |
+      sha256sum | cut -d' ' -f1)"
   fi
   if [[ -z "${arm64}" ]]; then
-    arm64="$(curl -fsSL "https://github.com/bell-sw/Liberica/releases/download/${tag}/bellsoft-jre${tag}-linux-aarch64.tar.gz" | sha256sum | cut -d' ' -f1)"
+    arm64="$(curl -fsSL --retry 3 --retry-delay 2 \
+      "https://github.com/bell-sw/Liberica/releases/download/${tag}/bellsoft-jre${tag}-linux-aarch64.tar.gz" |
+      sha256sum | cut -d' ' -f1)"
   fi
 
   printf '%s %s\n' "${amd64}" "${arm64}"
 }
 
+# ---------------------------------------------------------------------------
+# Dockerfile helpers
+# ---------------------------------------------------------------------------
+
 get_arg() { # <file> <name>
-  sed -n "s/^ARG ${2}=//p" "$1" | head -n 1
+  awk -v name="$2" '
+    index($0, "ARG " name "=") == 1 {
+      sub("^ARG " name "=", "")
+      print
+      exit
+    }
+  ' "$1"
 }
 
 set_arg() { # <file> <name> <value>
@@ -275,88 +400,246 @@ with open(path, "w") as handle:
 PY
 }
 
-need() { # <description> <value>
-  if [[ -z "$2" ]]; then
-    printf 'error: could not resolve %s\n' "$1" >&2
-    exit 1
+apply_component() { # <rel> <file> <comp> <latest> <tag>
+  local rel="$1"
+  local file="$2"
+  local comp="$3"
+  local latest="$4"
+  local tag="$5"
+  local checksums=""
+  local amd64=""
+  local arm64=""
+
+  case "${comp}" in
+    chisel)
+      with_step "  set CHISEL_VERSION=${latest} in ${rel}" \
+        set_arg "${file}" CHISEL_VERSION "${latest}" || return 1
+      return 0
+      ;;
+    nodejs)
+      with_step_capture "  fetch Node.js ${latest} checksums" checksums \
+        node_checksums "${latest}" || return 1
+      ;;
+    bun)
+      with_step_capture "  fetch Bun ${latest} checksums" checksums \
+        bun_checksums "${tag}" || return 1
+      ;;
+    java)
+      with_step_capture "  fetch Liberica ${latest} checksums" checksums \
+        liberica_checksums "${latest}" || return 1
+      ;;
+    *)
+      printf 'error: %s (%s): unsupported runtime\n' "${rel}" "${comp}" >&2
+      return 1
+      ;;
+  esac
+
+  read -r amd64 arm64 <<<"${checksums}"
+  if [[ -z "${amd64}" || -z "${arm64}" ]]; then
+    printf 'error: %s (%s): could not resolve checksums for %s\n' \
+      "${rel}" "${comp}" "${latest}" >&2
+    return 1
   fi
+
+  case "${comp}" in
+    nodejs)
+      with_step "  set NODE_VERSION=${latest} in ${rel}" \
+        set_arg "${file}" NODE_VERSION "${latest}" || return 1
+      with_step "  set NODE_SHA256_AMD64 in ${rel}" \
+        set_arg "${file}" NODE_SHA256_AMD64 "${amd64}" || return 1
+      with_step "  set NODE_SHA256_ARM64 in ${rel}" \
+        set_arg "${file}" NODE_SHA256_ARM64 "${arm64}" || return 1
+      ;;
+    bun)
+      with_step "  set BUN_VERSION=${latest} in ${rel}" \
+        set_arg "${file}" BUN_VERSION "${latest}" || return 1
+      with_step "  set BUN_SHA256_AMD64 in ${rel}" \
+        set_arg "${file}" BUN_SHA256_AMD64 "${amd64}" || return 1
+      with_step "  set BUN_SHA256_ARM64 in ${rel}" \
+        set_arg "${file}" BUN_SHA256_ARM64 "${arm64}" || return 1
+      ;;
+    java)
+      with_step "  set LIBERICA_VERSION=${latest} in ${rel}" \
+        set_arg "${file}" LIBERICA_VERSION "${latest}" || return 1
+      with_step "  set LIBERICA_SHA256_AMD64 in ${rel}" \
+        set_arg "${file}" LIBERICA_SHA256_AMD64 "${amd64}" || return 1
+      with_step "  set LIBERICA_SHA256_ARM64 in ${rel}" \
+        set_arg "${file}" LIBERICA_SHA256_ARM64 "${arm64}" || return 1
+      ;;
+  esac
 }
 
-mapfile -t dockerfiles < <(find . -name Dockerfile -not -path './.git/*' | sort)
+# ---------------------------------------------------------------------------
+# Fetch upstream metadata
+# ---------------------------------------------------------------------------
 
-printf '\n%-7s %-44s %-9s %-16s %-16s\n' "STATUS" "DOCKERFILE" "RUNTIME" "CURRENT" "LATEST"
-printf '%s\n' "-------------------------------------------------------------------------------------------------"
+section "Fetching upstream metadata"
+
+require_capture "chisel: latest GitHub release" CHISEL_LATEST fetch_chisel_latest
+require_step "Bun: GitHub releases" fetch_bun_releases
+require_step "Java: Liberica GitHub releases (page 1)" fetch_liberica_page 1
+require_step "Java: Liberica GitHub releases (page 2)" fetch_liberica_page 2
+require_step "Java: combine Liberica release pages" merge_liberica_releases
+require_step "Node.js: release index" fetch_node_index
+
+# ---------------------------------------------------------------------------
+# Check Dockerfiles
+# ---------------------------------------------------------------------------
+
+mapfile -t dockerfiles < <(find . -name Dockerfile -not -path './.git/*' | sort)
+total="${#dockerfiles[@]}"
+
+section "Checking pinned versions in ${total} Dockerfile(s)"
+
+result_status=()
+result_file=()
+result_comp=()
+result_current=()
+result_latest=()
+
+record_result() { # <status> <file> <comp> <current> <latest>
+  result_status+=("$1")
+  result_file+=("$2")
+  result_comp+=("$3")
+  result_current+=("$4")
+  result_latest+=("$5")
+}
 
 updates=0
-for file in "${dockerfiles[@]}"; do
+applied=0
+errors=0
+skipped=0
+
+for i in "${!dockerfiles[@]}"; do
+  file="${dockerfiles[i]}"
   rel="${file#./}"
+  label="[$(printf '%2d' "$((i + 1))")/${total}] ${rel}"
+
   comp=""
   cur=""
   latest=""
   tag=""
 
-  if cur="$(get_arg "${file}" CHISEL_VERSION)"; [ -n "${cur}" ]; then
+  if cur="$(get_arg "${file}" CHISEL_VERSION)" && [[ -n "${cur}" ]]; then
     comp="chisel"
-    latest="${CHISEL_LATEST}"
-  elif cur="$(get_arg "${file}" BUN_VERSION)"; [ -n "${cur}" ]; then
+  elif cur="$(get_arg "${file}" BUN_VERSION)" && [[ -n "${cur}" ]]; then
     comp="bun"
-    tag="$(bun_latest "${cur%%.*}")"
-    latest="${tag#bun-v}"
-  elif cur="$(get_arg "${file}" NODE_VERSION)"; [ -n "${cur}" ]; then
+  elif cur="$(get_arg "${file}" NODE_VERSION)" && [[ -n "${cur}" ]]; then
     comp="nodejs"
-    latest="$(node_latest "${cur%%.*}")"
-  elif cur="$(get_arg "${file}" LIBERICA_VERSION)"; [ -n "${cur}" ]; then
+  elif cur="$(get_arg "${file}" LIBERICA_VERSION)" && [[ -n "${cur}" ]]; then
     comp="java"
-    latest="$(liberica_latest "${cur%%[!0-9]*}")"
   else
+    skipped=$((skipped + 1))
+    printf '  %-58s ... skipped (no pinned runtime)\n' "${label}" >&2
+    record_result "skip" "${rel}" "-" "-" "-"
     continue
   fi
 
-  need "the latest ${comp} version for ${rel}" "${latest}"
+  step_begin "${label} (${comp})"
+
+  errfile="${TMP_DIR}/check.err"
+  : >"${errfile}"
+  status=0
+  case "${comp}" in
+    chisel)
+      latest="${CHISEL_LATEST}"
+      ;;
+    bun)
+      tag="$(bun_latest "${cur%%.*}" 2>"${errfile}")" || status=$?
+      latest="${tag#bun-v}"
+      ;;
+    nodejs)
+      latest="$(node_latest "${cur%%.*}" 2>"${errfile}")" || status=$?
+      ;;
+    java)
+      latest="$(liberica_latest "${cur%%[!0-9]*}" 2>"${errfile}")" || status=$?
+      ;;
+  esac
+
+  if ((status != 0)); then
+    step_fail
+    errors=$((errors + 1))
+    printf 'error: %s (%s): could not resolve the latest version\n' \
+      "${rel}" "${comp}" >&2
+    if [[ -s "${errfile}" ]]; then
+      sed 's/^/      /' "${errfile}" >&2
+    fi
+    record_result "error" "${rel}" "${comp}" "${cur}" "-"
+    continue
+  fi
+
+  if [[ -z "${latest}" ]]; then
+    step_fail
+    errors=$((errors + 1))
+    printf 'error: %s (%s): no upstream release found for current version %s\n' \
+      "${rel}" "${comp}" "${cur}" >&2
+    record_result "error" "${rel}" "${comp}" "${cur}" "-"
+    continue
+  fi
 
   if [[ "${latest}" == "${cur}" ]]; then
-    printf '%-7s %-44s %-9s %-16s %-16s\n' "ok" "${rel}" "${comp}" "${cur}" "${latest}"
+    printf 'ok (%s)\n' "${cur}" >&2
+    record_result "ok" "${rel}" "${comp}" "${cur}" "${latest}"
     continue
   fi
 
   updates=$((updates + 1))
-  printf '%-7s %-44s %-9s %-16s %-16s\n' "update" "${rel}" "${comp}" "${cur}" "${latest}"
+  printf 'update (%s -> %s)\n' "${cur}" "${latest}" >&2
 
   if [[ "${APPLY}" != true ]]; then
+    record_result "update" "${rel}" "${comp}" "${cur}" "${latest}"
     continue
   fi
 
-  case "${comp}" in
-    chisel)
-      set_arg "${file}" CHISEL_VERSION "${latest}"
-      ;;
-    nodejs)
-      read -r sha_amd64 sha_arm64 <<<"$(node_checksums "${latest}")"
-      need "the Node.js ${latest} checksums" "${sha_amd64}${sha_arm64}"
-      set_arg "${file}" NODE_VERSION "${latest}"
-      set_arg "${file}" NODE_SHA256_AMD64 "${sha_amd64}"
-      set_arg "${file}" NODE_SHA256_ARM64 "${sha_arm64}"
-      ;;
-    bun)
-      read -r sha_amd64 sha_arm64 <<<"$(bun_checksums "${tag}")"
-      need "the Bun ${latest} checksums" "${sha_amd64}${sha_arm64}"
-      set_arg "${file}" BUN_VERSION "${latest}"
-      set_arg "${file}" BUN_SHA256_AMD64 "${sha_amd64}"
-      set_arg "${file}" BUN_SHA256_ARM64 "${sha_arm64}"
-      ;;
-    java)
-      read -r sha_amd64 sha_arm64 <<<"$(liberica_checksums "${latest}")"
-      need "the Liberica ${latest} checksums" "${sha_amd64}${sha_arm64}"
-      set_arg "${file}" LIBERICA_VERSION "${latest}"
-      set_arg "${file}" LIBERICA_SHA256_AMD64 "${sha_amd64}"
-      set_arg "${file}" LIBERICA_SHA256_ARM64 "${sha_arm64}"
-      ;;
-  esac
+  if apply_component "${rel}" "${file}" "${comp}" "${latest}" "${tag}"; then
+    applied=$((applied + 1))
+    record_result "applied" "${rel}" "${comp}" "${cur}" "${latest}"
+  else
+    errors=$((errors + 1))
+    printf 'error: %s (%s): failed to apply update %s -> %s\n' \
+      "${rel}" "${comp}" "${cur}" "${latest}" >&2
+    record_result "error" "${rel}" "${comp}" "${cur}" "${latest}"
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# Summary table
+# ---------------------------------------------------------------------------
+
+printf '\n'
+printf '%-8s %-44s %-9s %-16s %-16s\n' \
+  "STATUS" "DOCKERFILE" "RUNTIME" "CURRENT" "LATEST"
+printf '%s\n' "---------------------------------------------------------------------------------------------------"
+for i in "${!result_status[@]}"; do
+  printf '%-8s %-44s %-9s %-16s %-16s\n' \
+    "${result_status[i]}" \
+    "${result_file[i]}" \
+    "${result_comp[i]}" \
+    "${result_current[i]}" \
+    "${result_latest[i]}"
 done
 
 printf '\n'
+
+if ((errors > 0)); then
+  if [[ "${APPLY}" == true ]]; then
+    printf '%d update(s) applied, %d check(s) failed.\n' "${applied}" "${errors}" >&2
+  else
+    printf '%d check(s) failed.\n' "${errors}" >&2
+  fi
+  for i in "${!result_status[@]}"; do
+    if [[ "${result_status[i]}" == "error" ]]; then
+      printf '  - %s (%s)\n' "${result_file[i]}" "${result_comp[i]}" >&2
+    fi
+  done
+  exit 3
+fi
+
 if ((updates == 0)); then
   printf 'All pinned versions are up to date.\n'
+  if ((skipped > 0)); then
+    printf '(%d Dockerfile(s) skipped because they have no pinned runtime.)\n' "${skipped}"
+  fi
   exit 0
 fi
 
