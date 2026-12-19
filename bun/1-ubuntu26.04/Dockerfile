@@ -4,9 +4,9 @@
 # so there is only one Ubuntu release to track. Versions and checksums are
 # pinned for reproducible builds; bump them together.
 ARG BASE_IMAGE=ghcr.io/agungdh/chiseled-runtimes/base:bun-ubuntu-26.04
-ARG BUN_VERSION=1.4.5
-ARG BUN_SHA256_AMD64=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
-ARG BUN_SHA256_ARM64=18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84
+ARG BUN_VERSION=1.5.0
+ARG BUN_SHA256_AMD64=a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e
+ARG BUN_SHA256_ARM64=24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159
 
 FROM ubuntu:26.04 AS bun
 
